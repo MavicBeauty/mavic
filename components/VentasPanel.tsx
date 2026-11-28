@@ -16,6 +16,7 @@ interface Venta {
   comision_pct: number;
   parte_empleada: number;
   parte_negocio: number;
+  importe_fijo: number | null;
   nota: string | null;
   quien_nombre: string;
   liquidacion_id: string | null;
@@ -79,13 +80,27 @@ const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
 
 const CAMPO_LABELS: Record<string, string> = {
   fecha: 'Fecha', producto: 'Servicio', precio: 'Precio (€)', empleada: 'Empleada',
-  comision: 'Comisión %', pago: 'Pago', booksy: 'En Booksy', nota: 'Nota',
+  comision: 'Comisión %', parte: 'Pago empleada (€)', pago: 'Pago', booksy: 'En Booksy', nota: 'Nota',
 };
 
 function fmtValorCambio(campo: string, valor: string) {
   if (campo === 'fecha' && /^\d{4}-\d{2}-\d{2}$/.test(valor)) return fmtFecha(valor);
   if (campo === 'pago') return valor === 'datafono' ? 'Datáfono' : 'Efectivo';
   return valor === '' ? '—' : valor;
+}
+
+// Tarifas fijas por (empleada, producto) — sql/registro_tarifas_fijas.sql
+const tarifaKey = (empleadaId: string, productoId: string) => `${empleadaId}|${productoId}`;
+
+// Reparto de una venta: por % de la empleada o por importe fijo. Con importe
+// fijo, el % se guarda igualmente (derivado) porque comision_pct es NOT NULL.
+function calcReparto(precio: number, modoFijo: boolean, fijo: number, pct: number) {
+  const parteEmpleada = round2(modoFijo ? fijo : precio * pct / 100);
+  return {
+    parteEmpleada,
+    parteNegocio: round2(precio - parteEmpleada),
+    pct: modoFijo ? (precio > 0 ? round2(parteEmpleada / precio * 100) : 0) : pct,
+  };
 }
 
 // Valor del select de producto cuando se conserva el producto original de la
@@ -100,6 +115,7 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
   const [liquidaciones, setLiquidaciones] = useState<Liquidacion[]>([]);
   const [productos, setProductos] = useState<Producto[]>([]);
   const [empleadas, setEmpleadas] = useState<Empleada[]>([]);
+  const [tarifas, setTarifas] = useState<Map<string, number>>(new Map());
   const [msg, setMsg] = useState('');
 
   const [month, setMonth] = useState(new Date().getMonth() + 1);
@@ -113,6 +129,8 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
   const [precio, setPrecio] = useState('');
   const [empleadaId, setEmpleadaId] = useState('');
   const [pct, setPct] = useState('');
+  const [modoFijo, setModoFijo] = useState(false);
+  const [fijo, setFijo] = useState('');
   const [metodoPago, setMetodoPago] = useState<'efectivo' | 'datafono'>('efectivo');
   const [enBooksy, setEnBooksy] = useState(false);
   const [nota, setNota] = useState('');
@@ -132,7 +150,7 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
   const [ediciones, setEdiciones] = useState<Edicion[]>([]);
   const [editVenta, setEditVenta] = useState<Venta | null>(null);
   const [editForm, setEditForm] = useState({
-    fecha: '', productoId: PRODUCTO_ACTUAL, precio: '', empleadaId: '', pct: '',
+    fecha: '', productoId: PRODUCTO_ACTUAL, precio: '', empleadaId: '', pct: '', modoFijo: false, fijo: '',
     metodoPago: 'efectivo' as 'efectivo' | 'datafono', enBooksy: false, nota: '',
   });
   const [savingEdit, setSavingEdit] = useState(false);
@@ -144,10 +162,10 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
   };
 
   const load = useCallback(async () => {
-    const [ventasRes, liqRes, prodRes, empRes, edicRes] = await Promise.all([
+    const [ventasRes, liqRes, prodRes, empRes, edicRes, tarifasRes] = await Promise.all([
       supabase
         .from('registro_ventas')
-        .select('id, fecha, producto_id, producto_nombre, precio, empleada_id, empleada_nombre, comision_pct, parte_empleada, parte_negocio, nota, quien_nombre, liquidacion_id, metodo_pago, en_booksy, created_at')
+        .select('id, fecha, producto_id, producto_nombre, precio, empleada_id, empleada_nombre, comision_pct, parte_empleada, parte_negocio, importe_fijo, nota, quien_nombre, liquidacion_id, metodo_pago, en_booksy, created_at')
         .order('fecha', { ascending: false })
         .order('created_at', { ascending: false }),
       supabase
@@ -170,10 +188,14 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
         .from('registro_ventas_ediciones')
         .select('id, venta_id, editado_por_nombre, editado_at, cambios')
         .order('editado_at', { ascending: true }),
+      supabase
+        .from('registro_tarifas_fijas')
+        .select('empleada_id, producto_id, importe'),
     ]);
     // numeric columns come back from PostgREST as strings — coerce before summing.
-    type VentaRaw = Omit<Venta, 'precio' | 'comision_pct' | 'parte_empleada' | 'parte_negocio'> & {
+    type VentaRaw = Omit<Venta, 'precio' | 'comision_pct' | 'parte_empleada' | 'parte_negocio' | 'importe_fijo'> & {
       precio: number | string; comision_pct: number | string; parte_empleada: number | string; parte_negocio: number | string;
+      importe_fijo: number | string | null;
     };
     setVentas(((ventasRes.data as VentaRaw[] | null) ?? []).map(v => ({
       ...v,
@@ -181,6 +203,7 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
       comision_pct: Number(v.comision_pct),
       parte_empleada: Number(v.parte_empleada),
       parte_negocio: Number(v.parte_negocio),
+      importe_fijo: v.importe_fijo === null ? null : Number(v.importe_fijo),
     })));
     type LiqRaw = Omit<Liquidacion, 'total'> & { total: number | string };
     setLiquidaciones(((liqRes.data as LiqRaw[] | null) ?? []).map(l => ({ ...l, total: Number(l.total) })));
@@ -192,6 +215,9 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
       comision_pct: e.comision_pct === null ? null : Number(e.comision_pct),
     })));
     setEdiciones((edicRes.data as Edicion[] | null) ?? []);
+    type TarifaRaw = { empleada_id: string; producto_id: string; importe: number | string };
+    setTarifas(new Map(((tarifasRes.data as TarifaRaw[] | null) ?? [])
+      .map(t => [tarifaKey(t.empleada_id, t.producto_id), Number(t.importe)] as [string, number])));
     setLoading(false);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -225,12 +251,23 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
     }
   }, [empleadas, isAdmin, empleadaId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Tarifa fija de la empleada para este producto: si existe, manda sobre el %.
+  const tarifaSel = tarifas.get(tarifaKey(empleadaSel?.id ?? '', productoId));
+  useEffect(() => {
+    setModoFijo(tarifaSel != null);
+    setFijo(tarifaSel != null ? String(tarifaSel) : '');
+  }, [tarifaSel, empleadaSel?.id, productoId]);
+
   const precioNum = parseFloat(precio) || 0;
   const pctNum = parseFloat(pct) || 0;
-  const parteEmpleadaPreview = round2(precioNum * pctNum / 100);
-  const parteNegocioPreview = round2(precioNum - parteEmpleadaPreview);
+  const fijoNum = parseFloat(fijo) || 0;
+  const reparto = calcReparto(precioNum, modoFijo, fijoNum, pctNum);
+  const parteEmpleadaPreview = reparto.parteEmpleada;
+  const parteNegocioPreview = reparto.parteNegocio;
   const pctDefecto = empleadaSel?.comision_pct;
-  const esManual = pct !== '' && pctDefecto != null && parseFloat(pct) !== pctDefecto;
+  const esManual = modoFijo
+    ? fijo !== '' && tarifaSel != null && fijoNum !== tarifaSel
+    : pct !== '' && pctDefecto != null && parseFloat(pct) !== pctDefecto;
 
   const handleAddVenta = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -238,7 +275,10 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
     if (!prod) { flash('Error: elige un producto'); return; }
     if (!empleadaSel) { flash('Error: elige una empleada'); return; }
     if (!precioNum || precioNum <= 0) { flash('Error: precio inválido'); return; }
-    if (pctNum < 0 || pctNum > 100) { flash('Error: % inválido (0-100)'); return; }
+    if (modoFijo) {
+      if (fijo === '' || fijoNum < 0) { flash('Error: importe fijo inválido'); return; }
+      if (fijoNum > precioNum) { flash('Error: el importe fijo de la empleada supera el precio'); return; }
+    } else if (pctNum < 0 || pctNum > 100) { flash('Error: % inválido (0-100)'); return; }
     setSaving(true);
     const { error } = await supabase.from('registro_ventas').insert({
       fecha,
@@ -247,9 +287,10 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
       precio: precioNum,
       empleada_id: empleadaSel.id,
       empleada_nombre: empleadaSel.name,
-      comision_pct: pctNum,
+      comision_pct: reparto.pct,
       parte_empleada: parteEmpleadaPreview,
       parte_negocio: parteNegocioPreview,
+      importe_fijo: modoFijo ? parteEmpleadaPreview : null,
       nota: nota.trim() || null,
       metodo_pago: metodoPago,
       en_booksy: enBooksy,
@@ -286,6 +327,8 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
       precio: String(v.precio),
       empleadaId: v.empleada_id,
       pct: String(v.comision_pct),
+      modoFijo: v.importe_fijo != null,
+      fijo: v.importe_fijo != null ? String(v.importe_fijo) : '',
       metodoPago: v.metodo_pago,
       enBooksy: v.en_booksy,
       nota: v.nota ?? '',
@@ -293,16 +336,31 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
     setEditVenta(v);
   };
 
+  // Al cambiar producto o empleada en la corrección, volver a aplicar la
+  // tarifa fija que corresponda (o el % por defecto si no hay).
+  const aplicarTarifa = (f: typeof editForm, empId: string, prodId: string, empCambio: boolean): typeof editForm => {
+    const t = tarifas.get(tarifaKey(empId, prodId));
+    if (t != null) return { ...f, empleadaId: empId, modoFijo: true, fijo: String(t) };
+    const def = empleadas.find(x => x.id === empId)?.comision_pct;
+    const pct = (empCambio || f.modoFijo) && def != null ? String(def) : f.pct;
+    return { ...f, empleadaId: empId, modoFijo: false, pct };
+  };
+
   const editPrecioNum = parseFloat(editForm.precio) || 0;
   const editPctNum = parseFloat(editForm.pct) || 0;
-  const editParteEmpleada = round2(editPrecioNum * editPctNum / 100);
-  const editParteNegocio = round2(editPrecioNum - editParteEmpleada);
+  const editFijoNum = parseFloat(editForm.fijo) || 0;
+  const editReparto = calcReparto(editPrecioNum, editForm.modoFijo, editFijoNum, editPctNum);
+  const editParteEmpleada = editReparto.parteEmpleada;
+  const editParteNegocio = editReparto.parteNegocio;
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editVenta) return;
     if (!editPrecioNum || editPrecioNum <= 0) { flash('Error: precio inválido'); return; }
-    if (editPctNum < 0 || editPctNum > 100) { flash('Error: % inválido (0-100)'); return; }
+    if (editForm.modoFijo) {
+      if (editForm.fijo === '' || editFijoNum < 0) { flash('Error: importe fijo inválido'); return; }
+      if (editFijoNum > editPrecioNum) { flash('Error: el importe fijo de la empleada supera el precio'); return; }
+    } else if (editPctNum < 0 || editPctNum > 100) { flash('Error: % inválido (0-100)'); return; }
 
     let prodId = editVenta.producto_id;
     let prodNombre = editVenta.producto_nombre;
@@ -332,9 +390,10 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
         precio: editPrecioNum,
         empleada_id: empId,
         empleada_nombre: empNombre,
-        comision_pct: editPctNum,
+        comision_pct: editReparto.pct,
         parte_empleada: editParteEmpleada,
         parte_negocio: editParteNegocio,
+        importe_fijo: editForm.modoFijo ? editParteEmpleada : null,
         metodo_pago: editForm.metodoPago,
         en_booksy: editForm.enBooksy,
         nota: editForm.nota.trim() || null,
@@ -660,12 +719,21 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
                 <p className="px-3 py-2 text-sm font-semibold text-gray-700">{profile.name}</p>
               )}
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-gray-600 mb-1">
-                Comisión % {esManual && <span className="text-mavic-pink">(manual)</span>}
-              </label>
-              <input type="number" step="0.5" min="0" max="100" value={pct} onChange={e => setPct(e.target.value)} required placeholder="%" className={`w-20 ${inputCls} text-right`} />
-            </div>
+            {modoFijo ? (
+              <div>
+                <label className="block text-xs font-semibold text-gray-600 mb-1">
+                  Tarifa fija € {esManual && <span className="text-mavic-pink">(manual)</span>}
+                </label>
+                <input type="number" step="0.01" min="0" value={fijo} onChange={e => setFijo(e.target.value)} required placeholder="€" className={`w-24 ${inputCls} text-right`} />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs font-semibold text-gray-600 mb-1">
+                  Comisión % {esManual && <span className="text-mavic-pink">(manual)</span>}
+                </label>
+                <input type="number" step="0.5" min="0" max="100" value={pct} onChange={e => setPct(e.target.value)} required placeholder="%" className={`w-20 ${inputCls} text-right`} />
+              </div>
+            )}
             {precioNum > 0 && (
               <p className="text-sm text-gray-600 pb-2">
                 → Empleada: <span className="font-bold">{fmtEuros(parteEmpleadaPreview)}</span>
@@ -790,7 +858,9 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
                         <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">Booksy</span>
                       )}
                     </td>
-                    <td className="px-3 py-2 text-right text-gray-500 tabular-nums">{v.comision_pct}%</td>
+                    <td className="px-3 py-2 text-right text-gray-500 tabular-nums" title={v.importe_fijo != null ? `Tarifa fija (${v.comision_pct}% del precio)` : undefined}>
+                      {v.importe_fijo != null ? 'Fijo' : `${v.comision_pct}%`}
+                    </td>
                     <td className="px-3 py-2 text-right font-semibold text-mavic-black tabular-nums">{fmtEuros(v.parte_empleada)}</td>
                     {isAdmin && <td className="px-3 py-2 text-right font-semibold text-emerald-700 tabular-nums">{fmtEuros(v.parte_negocio)}</td>}
                     <td className="px-3 py-2 whitespace-nowrap">
@@ -960,7 +1030,11 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
                     onChange={e => {
                       const id = e.target.value;
                       const prod = productos.find(p => p.id === id);
-                      setEditForm(f => ({ ...f, productoId: id, precio: prod ? String(prod.precio) : f.precio }));
+                      const prodKey = id === PRODUCTO_ACTUAL ? (editVenta.producto_id ?? '') : id;
+                      setEditForm(f => aplicarTarifa(
+                        { ...f, productoId: id, precio: prod ? String(prod.precio) : f.precio },
+                        f.empleadaId, prodKey, false,
+                      ));
                     }}
                     required
                     className={`w-full ${selectCls}`}
@@ -1046,8 +1120,11 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
                       value={editForm.empleadaId}
                       onChange={e => {
                         const id = e.target.value;
-                        const emp = empleadas.find(x => x.id === id);
-                        setEditForm(f => ({ ...f, empleadaId: id, pct: emp?.comision_pct != null ? String(emp.comision_pct) : f.pct }));
+                        setEditForm(f => aplicarTarifa(
+                          f, id,
+                          f.productoId === PRODUCTO_ACTUAL ? (editVenta.producto_id ?? '') : f.productoId,
+                          true,
+                        ));
                       }}
                       required
                       className={selectCls}
@@ -1061,10 +1138,17 @@ export default function VentasPanel({ profile, isAdmin, onLiquidado }: VentasPan
                     <p className="px-3 py-2 text-sm font-semibold text-gray-700">{editVenta.empleada_nombre}</p>
                   )}
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-600 mb-1">Comisión %</label>
-                  <input type="number" step="0.5" min="0" max="100" value={editForm.pct} onChange={e => setEditForm(f => ({ ...f, pct: e.target.value }))} required className={`w-20 ${inputCls} text-right`} />
-                </div>
+                {editForm.modoFijo ? (
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Tarifa fija €</label>
+                    <input type="number" step="0.01" min="0" value={editForm.fijo} onChange={e => setEditForm(f => ({ ...f, fijo: e.target.value }))} required className={`w-24 ${inputCls} text-right`} />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Comisión %</label>
+                    <input type="number" step="0.5" min="0" max="100" value={editForm.pct} onChange={e => setEditForm(f => ({ ...f, pct: e.target.value }))} required className={`w-20 ${inputCls} text-right`} />
+                  </div>
+                )}
                 {editPrecioNum > 0 && (
                   <p className="text-sm text-gray-600 pb-2">
                     → Empleada: <span className="font-bold">{fmtEuros(editParteEmpleada)}</span>

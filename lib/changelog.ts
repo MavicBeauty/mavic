@@ -11,6 +11,14 @@ export interface ChangelogEntry {
 // plain language, no jargon, always say why it changed.
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    id: '2026-11-28-tarifas-fijas',
+    date: '2026-11-28',
+    title: 'Tarifas fijas por servicio para cada empleada',
+    description: 'En Registro → Configuración hay una sección nueva, "Tarifas fijas por servicio". Eliges a la empleada y, al lado de cada servicio, escribes el importe fijo que se lleva (por ejemplo, 30 € por cada lifting). Al lado verás cuánto le queda al negocio. Cuando se registre ese servicio con esa empleada, se usará el importe fijo en vez del %, y en la lista de servicios aparecerá "Fijo" en la columna de comisión. Si un servicio no tiene tarifa fija, se sigue usando el % de siempre. Esto se rellena una sola vez: solo hay que volver a tocarlo si cambian las condiciones con esa persona. Para quitar una tarifa, borra el importe y pulsa "Guardar".',
+    why: 'Algunas personas no cobran un porcentaje sino una cantidad fija por servicio (30 € por lifting, cueste 40 € o 45 €). Antes había que calcular a mano el % equivalente en cada venta. Ahora se configura una vez y el reparto sale solo.',
+    tag: 'nuevo',
+  },
+  {
     id: '2026-08-31-vacaciones-horario',
     date: '2026-08-31',
     title: 'Nueva opción "Vacaciones" en Control de horarios',

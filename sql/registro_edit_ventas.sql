@@ -174,6 +174,11 @@ begin
   if new.comision_pct is distinct from old.comision_pct then
     cambios := cambios || jsonb_build_object('campo','comision','antes',old.comision_pct::text,'despues',new.comision_pct::text);
   end if;
+  -- Tarifa fija (sql/registro_tarifas_fijas.sql): el % es derivado, lo que
+  -- importa es cuánto se lleva la empleada.
+  if new.parte_empleada is distinct from old.parte_empleada then
+    cambios := cambios || jsonb_build_object('campo','parte','antes',old.parte_empleada::text,'despues',new.parte_empleada::text);
+  end if;
   if new.metodo_pago is distinct from old.metodo_pago then
     cambios := cambios || jsonb_build_object('campo','pago','antes',old.metodo_pago,'despues',new.metodo_pago);
   end if;
