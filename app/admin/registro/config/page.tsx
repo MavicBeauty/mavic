@@ -35,13 +35,18 @@ export default function RegistroConfigPage() {
   const [precioEdits, setPrecioEdits] = useState<Record<string, string>>({});
   const [pctEdits, setPctEdits] = useState<Record<string, string>>({});
 
+  // Tarifas fijas por (empleada, producto) — sql/registro_tarifas_fijas.sql
+  const [tarifas, setTarifas] = useState<Map<string, number>>(new Map());
+  const [tarifaEmpleadaId, setTarifaEmpleadaId] = useState('');
+  const [tarifaEdits, setTarifaEdits] = useState<Record<string, string>>({});
+
   const flash = (text: string) => {
     setMsg(text);
     setTimeout(() => setMsg(''), 3000);
   };
 
   const load = useCallback(async () => {
-    const [{ data: prods }, { data: profs }] = await Promise.all([
+    const [{ data: prods }, { data: profs }, { data: tars }] = await Promise.all([
       supabase
         .from('registro_productos')
         .select('id, nombre, categoria, precio, activo')
@@ -53,6 +58,9 @@ export default function RegistroConfigPage() {
         .eq('role', 'portal')
         .eq('portal_registro', true)
         .order('name'),
+      supabase
+        .from('registro_tarifas_fijas')
+        .select('empleada_id, producto_id, importe'),
     ]);
     // numeric columns come back from PostgREST as strings — coerce before using.
     setProductos(
@@ -63,6 +71,10 @@ export default function RegistroConfigPage() {
       ((profs as Array<Omit<Empleada, 'comision_pct'> & { comision_pct: number | string | null }> | null) ?? [])
         .map(e => ({ ...e, comision_pct: e.comision_pct === null ? null : Number(e.comision_pct) }))
     );
+    setTarifas(new Map(
+      ((tars as Array<{ empleada_id: string; producto_id: string; importe: number | string }> | null) ?? [])
+        .map(t => [`${t.empleada_id}|${t.producto_id}`, Number(t.importe)] as [string, number])
+    ));
     setLoading(false);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -113,6 +125,32 @@ export default function RegistroConfigPage() {
     load();
   };
 
+  const tarifaDe = (empleadaId: string, productoId: string) => tarifas.get(`${empleadaId}|${productoId}`);
+  const numTarifas = (empleadaId: string) =>
+    Array.from(tarifas.keys()).filter(k => k.startsWith(`${empleadaId}|`)).length;
+
+  // Vacío = quitar la tarifa fija (vuelve al % de la empleada).
+  const handleSaveTarifa = async (productoId: string) => {
+    const raw = (tarifaEdits[productoId] ?? '').trim();
+    if (raw === '') {
+      const { error } = await supabase.from('registro_tarifas_fijas').delete()
+        .eq('empleada_id', tarifaEmpleadaId).eq('producto_id', productoId);
+      if (error) { flash(`Error: ${error.message}`); return; }
+    } else {
+      const importe = parseFloat(raw);
+      if (isNaN(importe) || importe < 0) { flash('Error: importe inválido'); return; }
+      const prod = productos.find(p => p.id === productoId);
+      if (prod && importe > prod.precio) { flash('Error: la tarifa supera el precio del servicio'); return; }
+      const { error } = await supabase.from('registro_tarifas_fijas').upsert({
+        empleada_id: tarifaEmpleadaId, producto_id: productoId, importe, updated_at: new Date().toISOString(),
+      });
+      if (error) { flash(`Error: ${error.message}`); return; }
+    }
+    setTarifaEdits(prev => { const next = { ...prev }; delete next[productoId]; return next; });
+    flash('✓ Tarifa actualizada');
+    load();
+  };
+
   if (loading) {
     return (
       <div className="min-h-screen bg-mavic-beige flex items-center justify-center">
@@ -127,7 +165,7 @@ export default function RegistroConfigPage() {
         <div className="max-w-3xl mx-auto px-4 py-5 flex justify-between items-center">
           <div>
             <h1 className="text-xl font-bold">Configuración del Registro</h1>
-            <p className="text-white/80 text-sm">Productos, precios y comisiones</p>
+            <p className="text-white/80 text-sm">Productos, precios, comisiones y tarifas fijas</p>
           </div>
           <Link href="/admin/registro" className="text-white/80 hover:text-white text-sm font-semibold transition">
             ← Registro
@@ -180,9 +218,73 @@ export default function RegistroConfigPage() {
                     Guardar
                   </button>
                 )}
+                {numTarifas(e.id) > 0 && (
+                  <span className="text-xs text-gray-500">
+                    + {numTarifas(e.id)} {numTarifas(e.id) === 1 ? 'tarifa fija' : 'tarifas fijas'}
+                  </span>
+                )}
               </div>
             ))}
           </div>
+        </div>
+
+        {/* Tarifas fijas por empleada y servicio */}
+        <div className="bg-white rounded-lg shadow-lg p-5 mb-5 border-l-4 border-l-mavic-gold">
+          <h2 className="text-sm font-bold text-gray-700 mb-1 uppercase tracking-wide">Tarifas fijas por servicio</h2>
+          <p className="text-xs text-gray-500 mb-4">
+            Para quien cobra un importe fijo por servicio en vez de un % (ej. 30 € por cada lifting).
+            Se rellena una vez y solo se cambia si cambian las condiciones. Si un servicio tiene tarifa fija,
+            al registrarlo se usa ese importe; si no, se usa el % de arriba. Vacío = sin tarifa fija.
+          </p>
+          <select
+            value={tarifaEmpleadaId}
+            onChange={e => { setTarifaEmpleadaId(e.target.value); setTarifaEdits({}); }}
+            className="select-mavic mb-4 px-3 py-2 border border-gray-200 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-mavic-pink"
+          >
+            <option value="">— Elegir empleada —</option>
+            {empleadas.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+          </select>
+          {tarifaEmpleadaId && (
+            <div className="space-y-1.5">
+              {productos.filter(p => p.activo).map(p => {
+                const actual = tarifaDe(tarifaEmpleadaId, p.id);
+                const valor = tarifaEdits[p.id] ?? (actual == null ? '' : String(actual));
+                const cambiado = tarifaEdits[p.id] !== undefined
+                  && (tarifaEdits[p.id].trim() === '' ? actual != null : parseFloat(tarifaEdits[p.id]) !== actual);
+                const num = parseFloat(valor);
+                return (
+                  <div key={p.id} className="flex flex-wrap items-center gap-3">
+                    <span className="flex-1 min-w-48 text-sm text-gray-700">
+                      {p.nombre} <span className="text-gray-400">— {fmtEuros(p.precio)}</span>
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={valor}
+                        onChange={ev => setTarifaEdits(prev => ({ ...prev, [p.id]: ev.target.value }))}
+                        placeholder="—"
+                        className="w-20 px-3 py-1.5 border border-gray-200 rounded-lg text-sm text-right focus:outline-none focus:ring-2 focus:ring-mavic-pink"
+                      />
+                      <span className="text-sm text-gray-500">€</span>
+                    </div>
+                    <span className="w-28 text-xs text-gray-400 tabular-nums">
+                      {valor.trim() !== '' && !isNaN(num) && num <= p.precio ? `negocio ${fmtEuros(p.precio - num)}` : ''}
+                    </span>
+                    {cambiado && (
+                      <button
+                        onClick={() => handleSaveTarifa(p.id)}
+                        className="bg-mavic-pink text-white font-bold px-3 py-1.5 rounded-lg text-xs transition hover:bg-mavic-pink/90"
+                      >
+                        Guardar
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Nuevo producto */}
